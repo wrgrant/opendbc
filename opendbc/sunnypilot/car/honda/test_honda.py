@@ -5,6 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 import unittest
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -14,6 +15,7 @@ from opendbc.car import DT_CTRL, gen_empty_fingerprint, structs
 from opendbc.car.structs import CarParams
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.honda.values import CAR
+from opendbc.car.honda import hondacan
 from opendbc.car.honda.carcontroller import CruiseButtons
 from opendbc.sunnypilot.car.honda.values_ext import HondaFlagsSP, HondaSafetyFlagsSP
 from opendbc.sunnypilot.car.interfaces import setup_interfaces
@@ -125,6 +127,42 @@ class TestHondaStockLongitudinal(unittest.TestCase):
     addrs = {addr for addr, _, _ in self._run(CI, True)}
     self.assertIn(0x1FA, addrs)
     self.assertIn(0x30C, addrs)
+
+
+class TestOdysseyEpsFeature(unittest.TestCase):
+  """Byte 3 of STEERING_CONTROL: the just-enough v4 EPS's feature switch. card sets CarController.odyssey_eps_feature."""
+  def test_create_steering_control_packs_byte_3_with_its_checksum(self):
+    from opendbc.can import CANPacker, CANParser
+    packer = CANPacker('honda_odyssey_exl_2018_generated')
+    parser = CANParser('honda_odyssey_exl_2018_generated', [('STEERING_CONTROL', 0)], 0)
+    can = SimpleNamespace(lkas=0)
+    for t, (feature, torque, active) in enumerate(((0xB1, 0, False), (0xB1, -1200, True), (0x00, 300, True), (0xB1, 4096, True))):
+      addr, dat, bus = hondacan.create_steering_control(packer, can, torque, active, False, eps_feature=feature)
+      self.assertEqual((addr, bus, len(dat), dat[3]), (0xE4, 0, 5, feature))
+      self.assertEqual(parser.update([(t + 1, [(addr, dat, bus)])]), {0xE4}, 'the checksum and counter hold')
+      self.assertEqual(parser.vl['STEERING_CONTROL']['SET_ME_X00_2'], feature)
+      self.assertEqual(parser.vl['STEERING_CONTROL']['STEER_TORQUE'], torque if active else 0)
+    # without the argument, the frame is what it always was
+    self.assertEqual(hondacan.create_steering_control(CANPacker('honda_odyssey_exl_2018_generated'), can, 300, True, False),
+                     hondacan.create_steering_control(CANPacker('honda_odyssey_exl_2018_generated'), can, 300, True, False, eps_feature=0))
+
+  def test_the_controller_sends_its_feature_byte_in_every_frame(self):
+    for feature in (0x00, 0xB1):
+      CI = _honda_ci(CAR.HONDA_ODYSSEY, False)
+      self.assertEqual(CI.CC.odyssey_eps_feature, 0)  # off unless card turns it on
+      CI.CC.odyssey_eps_feature = feature
+      frames = [dat for addr, dat, _ in self._run(CI) if addr == 0xE4]
+      self.assertEqual(len(frames), 20)
+      self.assertEqual({dat[3] for dat in frames}, {feature})
+
+  @staticmethod
+  def _run(CI, frames=20):
+    sends = []
+    cc = structs.CarControl(latActive=False)
+    for frame in range(frames):
+      CI.update([])
+      sends += CI.apply(cc.as_reader(), structs.CarControlSP(), frame * 10000000)[1]
+    return sends
 
 
 class TestOdysseyMap(unittest.TestCase):

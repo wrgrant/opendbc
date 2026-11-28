@@ -497,6 +497,17 @@ class TestHondaNidecStockLongSafety(HondaPcmEnableBase, TestHondaNidecSafetyBase
     self.assertFalse(self._tx(self._button_msg(Btn.CANCEL, bus=self.BUTTONS_BUS)))
     self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x1FA))
 
+  def test_odyssey_eps_feature_byte_passes(self):
+    """Byte 3 of STEERING_CONTROL (SET_ME_X00_2) turns the just-enough v4 EPS's telemetry on (0xB1) or off (0x00). The
+    safety passes it unmodified, engaged or not, while the torque rule stays as it is."""
+    for allowed in (0, 1):
+      self.safety.set_controls_allowed(allowed)
+      for feature in (0x00, 0xB1):
+        for torque in (0, 0x1000):
+          msg = self.packer.make_can_msg_safety("STEERING_CONTROL", self.STEER_BUS, {"STEER_TORQUE": torque, "SET_ME_X00_2": feature})
+          self.assertEqual(msg.data[3], feature)
+          self.assertEqual(self._tx(msg), torque == 0 or bool(allowed), (allowed, feature, torque))
+
   def test_bosch_ignores_stock_long_flag(self):
     self.safety.set_safety_hooks(CarParams.SafetyModel.hondaBosch, 0)
     self.safety.init_tests()

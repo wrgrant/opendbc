@@ -55,6 +55,8 @@ class EpsModCarController:
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP):
     self.eps_mod_lookup = get_eps_mod_torque_lookup(CP, CP_SP)
     self.odyssey_eps_map = None
+    # Byte 3 of every STEERING_CONTROL. card sets it (0xB1: the just-enough v4 EPS's telemetry on); 0 is the stock frame.
+    self.odyssey_eps_feature = 0
     if CP.carFingerprint == CAR.HONDA_ODYSSEY and CP_SP.flags & HondaFlagsSP.EPS_MODIFIED:
       # Read once offroad at controller creation. Direct file avoids adding a
       # registered openpilot param outside this preparation task's write scope.
