@@ -47,6 +47,10 @@ static bool honda_bosch_radarless = false;
 static bool honda_bosch_canfd = false;
 static bool honda_nidec_hybrid = false;
 static bool honda_nidec_stock_long = false;  // sunnypilot: Nidec with the stock ACC doing gas and brake
+static bool honda_eps_angle = false;         // v9: dedicated 0xE6 EPS-side angle control mode
+static bool honda_e6_seen = false;
+static uint8_t honda_e6_last_cnt = 0U;
+static bool honda_angle_req_prev = false;
 typedef enum {HONDA_NIDEC, HONDA_BOSCH} HondaHw;
 static HondaHw honda_hw = HONDA_NIDEC;
 
@@ -102,7 +106,17 @@ static void honda_rx_hook(const CANPacket_t *msg) {
 
   // sample speed
   if (msg->addr == 0x158U) {
-    vehicle_moving = msg->data[0] | msg->data[1];
+    uint16_t raw_speed = (uint16_t)(((uint16_t)msg->data[0] << 8U) | msg->data[1]);
+    vehicle_moving = raw_speed != 0U;
+    if (honda_eps_angle) {
+      UPDATE_VEHICLE_SPEED((float)raw_speed * 0.01f / 3.6f);
+    }
+  }
+
+  // sample measured steering angle (0x156: 0.1 deg/LSB RIGHT+ -> 0.125 deg/LSB = *4/5)
+  if (honda_eps_angle && msg_matches(msg, 0x156U, 0U)) {
+    int angle_meas_new = to_signed(((int)msg->data[0] << 8) | (int)msg->data[1], 16);
+    update_sample(&angle_meas, (angle_meas_new * 4) / 5);
   }
 
   // check ACC main state
@@ -316,10 +330,106 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
 
   // STEER: safety check
   if ((msg->addr == 0xE4U) || (msg->addr == 0x194U)) {
+    bool steer_applied = (msg->data[0] | msg->data[1]) != 0U;
     if (!(controls_allowed || controls_allowed_lateral)) {
-      bool steer_applied = msg->data[0] | msg->data[1];
       if (steer_applied) {
         tx = false;
+      }
+    }
+    // v9 mutual exclusion: never allow nonzero 0xE4 torque while Feature Bit 2 (Angle Mode) is set in b3!
+    if (honda_eps_angle && (msg->addr == 0xE4U) && ((msg->data[3] & 0x04U) != 0U) && steer_applied) {
+      tx = false;
+    }
+  }
+
+  // v9 EPS ANGLE: dedicated 0xE6 angle command safety check (0.125 deg/LSB, b2[7]=ANGLE_REQ)
+  if (msg_matches(msg, 0xE6U, 0U)) {
+    if (!honda_eps_angle) {
+      tx = false;
+    } else {
+      static const AngleSteeringLimits HONDA_EPS_ANGLE_LIMITS = {
+        .max_angle = 4096,  // ±512.0 deg at 8 cts/deg
+        .angle_deg_to_can = 8.0f,
+        .angle_rate_up_lookup = {
+          {5.0f, 15.0f, 35.0f},
+          {3.0f, 1.2f, 0.4f}
+        },
+        .angle_rate_down_lookup = {
+          {5.0f, 15.0f, 35.0f},
+          {3.0f, 1.5f, 0.6f}
+        },
+        .frequency = 100U,
+      };
+      static const struct lookup_t HONDA_EPS_MAX_ANGLE_DEG = {
+        {5.0f, 15.0f, 35.0f},
+        {512.0f, 180.0f, 45.0f}
+      };
+      static const struct lookup_t HONDA_EPS_MAX_ERR_DEG = {
+        {5.0f, 15.0f, 35.0f},
+        {45.0f, 25.0f, 12.0f}
+      };
+
+      bool violation = false;
+      // 1. Validate Honda 4-bit checksum and non-repeated 2-bit counter BEFORE mutating any state!
+      if (honda_get_checksum(msg) != honda_compute_checksum(msg)) {
+        violation = true;
+      }
+      uint8_t cnt = honda_get_counter(msg);
+      if (honda_e6_seen && (cnt == honda_e6_last_cnt)) {
+        violation = true;
+      }
+
+      int desired_angle = to_signed(((int)msg->data[0] << 8) | (int)msg->data[1], 16);
+      bool steer_req = GET_BIT(msg, 23U);  // byte 2 bit 7 = ANGLE_REQ
+
+      // 2. Run RT frequency check ONLY on active requests so valid ANGLE_REQ=0 disarms NEVER get blocked!
+      if (steer_req && rt_angle_rate_limit_check(HONDA_EPS_ANGLE_LIMITS)) {
+        violation = true;
+      }
+
+      // 3. No active request when controls are not allowed
+      if (steer_req && !(controls_allowed || controls_allowed_lateral)) {
+        violation = true;
+      }
+
+      if (!violation && steer_req) {
+        const float meas_speed = SAFETY_MAX((vehicle_speed.min / VEHICLE_SPEED_FACTOR), 0.0f);
+        const float fudged_speed = SAFETY_MAX(meas_speed - 1.0f, 0.0f);
+        // Active absolute + exact measured-speed angle ceiling (45 deg takes effect right at 35.0 m/s!)
+        int max_ang_can = (int)(safety_interpolate(HONDA_EPS_MAX_ANGLE_DEG, meas_speed) * 8.0f);
+        max_ang_can = SAFETY_MIN(max_ang_can, HONDA_EPS_ANGLE_LIMITS.max_angle);
+        violation |= safety_max_limit_check(desired_angle, max_ang_can, -max_ang_can);
+
+        // Active measured-angle error bound around 0x156 SAS at exact measured speed
+        int max_err_can = (int)(safety_interpolate(HONDA_EPS_MAX_ERR_DEG, meas_speed) * 8.0f) + 1;
+        violation |= safety_max_limit_check(desired_angle, angle_meas.max + max_err_can, angle_meas.min - max_err_can);
+
+        if (!honda_angle_req_prev) {
+          // Clean bumpless re-entry within ±2.5 deg (±20 Q3) of Panda SAS (tolerates 1 deg phase lag!)
+          violation |= safety_max_limit_check(desired_angle, angle_meas.max + 20, angle_meas.min - 20);
+        } else {
+          int delta_up = (int)(safety_interpolate(HONDA_EPS_ANGLE_LIMITS.angle_rate_up_lookup, fudged_speed) * 8.0f) + 1;
+          int delta_dn = (int)(safety_interpolate(HONDA_EPS_ANGLE_LIMITS.angle_rate_down_lookup, fudged_speed) * 8.0f) + 1;
+          int hi = desired_angle_last + ((desired_angle_last > 0) ? delta_up : delta_dn);
+          int lo = desired_angle_last - ((desired_angle_last >= 0) ? delta_dn : delta_up);
+          violation |= safety_max_limit_check(desired_angle, hi, lo);
+        }
+      }
+
+      // 4. Commit command history ONLY when ALL checks pass!
+      if (violation) {
+        tx = false;
+      } else {
+        honda_e6_seen = true;
+        honda_e6_last_cnt = cnt;
+        if (steer_req) {
+          desired_angle_last = desired_angle;
+          honda_angle_req_prev = true;
+        } else {
+          // Unconditional disarm: ANGLE_REQ=0 is always safe even if SAS differs by 1 deg!
+          desired_angle_last = SAFETY_CLAMP(angle_meas.values[0], -HONDA_EPS_ANGLE_LIMITS.max_angle, HONDA_EPS_ANGLE_LIMITS.max_angle);
+          honda_angle_req_prev = false;
+        }
       }
     }
   }
@@ -378,11 +488,24 @@ static safety_config honda_nidec_init(uint16_t param) {
     {0x200, 0, 6, .check_relay = false},
   };
 
+  static const CanMsg HONDA_N_ANGLE_TX_MSGS[] = {
+    HONDA_N_COMMON_TX_MSGS
+    {0xE6, 0, 5, .check_relay = false},
+  };
+
+  static const CanMsg HONDA_N_ANGLE_STOCK_LONG_TX_MSGS[] = {
+    HONDA_N_LATERAL_TX_MSGS
+    {0xE6, 0, 5, .check_relay = false},
+    {0x1A6, 0, 8, .check_relay = false},
+    {0x296, 0, 4, .check_relay = false},
+  };
+
   const uint16_t HONDA_PARAM_NIDEC_ALT = 4;
 
   const uint16_t HONDA_PARAM_SP_NIDEC_HYBRID = 1;
   const uint16_t HONDA_PARAM_GAS_INTERCEPTOR = 2;
   const uint16_t HONDA_PARAM_SP_STOCK_LONGITUDINAL = 4;
+  const uint16_t HONDA_PARAM_SP_EPS_ANGLE = 8;
 
   honda_hw = HONDA_NIDEC;
   honda_brake = 0;
@@ -392,6 +515,10 @@ static safety_config honda_nidec_init(uint16_t param) {
   honda_bosch_long = false;
   honda_bosch_radarless = false;
   honda_bosch_canfd = false;
+  honda_eps_angle = GET_FLAG(current_safety_param_sp, HONDA_PARAM_SP_EPS_ANGLE);
+  honda_e6_seen = false;
+  honda_e6_last_cnt = 0U;
+  honda_angle_req_prev = false;
 
   safety_config ret;
 
@@ -401,6 +528,21 @@ static safety_config honda_nidec_init(uint16_t param) {
   enable_gas_interceptor = GET_FLAG(current_safety_param_sp, HONDA_PARAM_GAS_INTERCEPTOR);
   // the gas interceptor is openpilot longitudinal, so it wins if both are set
   honda_nidec_stock_long = GET_FLAG(current_safety_param_sp, HONDA_PARAM_SP_STOCK_LONGITUDINAL) && !enable_gas_interceptor;
+
+  if (honda_eps_angle && !enable_nidec_alt && !enable_gas_interceptor) {
+    static const RxCheck honda_nidec_angle_rx_checks[] = {
+      HONDA_COMMON_RX_CHECKS(0)
+      {.msg = {{0x1FA, 2, 8, 50U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // BRAKE_COMMAND
+      {.msg = {{0x156, 0, 6, 100U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // STEERING_SENSORS
+    };
+    SET_RX_CHECKS(honda_nidec_angle_rx_checks, ret);
+    if (honda_nidec_stock_long) {
+      SET_TX_MSGS(HONDA_N_ANGLE_STOCK_LONG_TX_MSGS, ret);
+    } else {
+      SET_TX_MSGS(HONDA_N_ANGLE_TX_MSGS, ret);
+    }
+    return ret;
+  }
 
   if (enable_nidec_alt) {
     // For Nidecs with main on signal on an alternate msg (missing 0x326)
@@ -528,6 +670,10 @@ static safety_config honda_bosch_init(uint16_t param) {
   honda_bosch_radarless = GET_FLAG(param, HONDA_PARAM_RADARLESS);
   honda_bosch_canfd = GET_FLAG(param, HONDA_PARAM_BOSCH_CANFD);
   honda_nidec_stock_long = false;
+  honda_eps_angle = false;
+  honda_e6_seen = false;
+  honda_e6_last_cnt = 0U;
+  honda_angle_req_prev = false;
   // Checking for alternate brake override from safety parameter
   honda_alt_brake_msg = GET_FLAG(param, HONDA_PARAM_ALT_BRAKE);
 
@@ -578,6 +724,10 @@ static bool honda_nidec_fwd_hook(int bus_num, int addr) {
     bool is_brake_msg = addr == 0x1FA;
     // with stock longitudinal, the stock ACC module's brake command always goes through
     block_msg = is_brake_msg && !honda_fwd_brake && !honda_nidec_stock_long;
+    // v9: never forward camera-side 0xE6 onto bus 0 EPS!
+    if (honda_eps_angle && (addr == 0xE6)) {
+      block_msg = true;
+    }
   }
 
   return block_msg;

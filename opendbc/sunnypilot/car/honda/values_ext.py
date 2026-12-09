@@ -19,3 +19,4 @@ class HondaSafetyFlagsSP:
   NIDEC_HYBRID = 1
   GAS_INTERCEPTOR = 2
   STOCK_LONGITUDINAL = 4
+  EPS_ANGLE = 8
