@@ -117,6 +117,10 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     self.gas = 0.0
     self.brake = 0.0
     self.last_torque = 0.0
+    self.odyssey_v9_angle_on = False
+    self.odyssey_v9_angle_req = False
+    self._odyssey_v9_e6_cnt = 0
+    self._odyssey_v9_req_prev = False
 
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update(self, self.CP, CC, CC_SP)
@@ -165,8 +169,26 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
         can_sends.append(make_tester_present_msg(0x18DAB0F1, 1, suppress_response=True))
 
     # Send steering command.
-    can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, apply_torque, CC.latActive, self.tja_control,
-                                                      self.odyssey_eps_feature))
+    v9_angle_deg = None
+    if self.odyssey_v9_angle_on:
+      # v9 500 Hz EPS Angle Mode: strict 0xE4 / 0xE6 mutual exclusion (0xE4 torque ALWAYS 0, request ALWAYS False).
+      apply_torque = 0
+      self.last_torque = 0.0
+      can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, 0, False, self.tja_control,
+                                                        self.odyssey_eps_feature))
+      angle_req = bool(self.odyssey_v9_angle_req)
+      meas_deg = float(CS.out.steeringAngleDeg)
+      v9_angle_deg = float(actuators.steeringAngleDeg) if angle_req else meas_deg
+      if angle_req and not self._odyssey_v9_req_prev:
+        # Guard entry tick within +/-1.5 deg of live SAS (strictly inside Panda's +/-2.5 deg bumpless re-entry window).
+        v9_angle_deg = float(np.clip(v9_angle_deg, meas_deg - 1.5, meas_deg + 1.5))
+      self._odyssey_v9_req_prev = angle_req
+      can_sends.append(hondacan.create_steering_angle_control(self.CAN, v9_angle_deg, angle_req, self._odyssey_v9_e6_cnt))
+      self._odyssey_v9_e6_cnt = (self._odyssey_v9_e6_cnt + 1) & 0x3
+    else:
+      self._odyssey_v9_req_prev = False
+      can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, apply_torque, CC.latActive, self.tja_control,
+                                                        self.odyssey_eps_feature))
 
     # wind brake from air resistance decel at high speed
     wind_brake = np.interp(CS.out.vEgo, [0.0, 2.3, 35.0], [0.001, 0.002, 0.15])
@@ -267,6 +289,8 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     new_actuators.brake = self.brake
     new_actuators.torque = self.last_torque
     new_actuators.torqueOutputCan = apply_torque
+    if v9_angle_deg is not None:
+      new_actuators.steeringAngleDeg = v9_angle_deg
 
     self.frame += 1
     return new_actuators, can_sends

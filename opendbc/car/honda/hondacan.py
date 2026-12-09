@@ -1,3 +1,4 @@
+import struct
 from opendbc.car import CanBusBase
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.honda.values import (HondaFlags, HONDA_BOSCH_ALT_RADAR, CarControllerParams)
@@ -134,6 +135,18 @@ def create_steering_control(packer, CAN, apply_torque, lkas_active, tja_control,
     values["SET_ME_X00_2"] = eps_feature
 
   return packer.make_can_msg("STEERING_CONTROL", CAN.lkas, values)
+
+
+def create_steering_angle_control(CAN, angle_deg_left, angle_req, counter):
+  """Odyssey just-enough v9 EPS: dedicated 5-byte 0xE6 angle command (RIGHT-positive 0.125 deg/LSB, b2[7]=ANGLE_REQ)."""
+  q3 = max(-4096, min(4095, int(round(-float(angle_deg_left) * 8.0))))
+  b01 = struct.pack(">h", q3)
+  b2 = 0x80 if angle_req else 0x00
+  b3 = 0x00
+  cnt = int(counter) & 0x3
+  s = 0xE + 0x6 + (b01[0] >> 4) + (b01[0] & 0xF) + (b01[1] >> 4) + (b01[1] & 0xF) + (b2 >> 4) + (b2 & 0xF) + cnt
+  b4 = (cnt << 4) | ((8 - s) & 0xF)
+  return (0xE6, b01 + bytes((b2, b3, b4)), CAN.lkas)
 
 
 def create_bosch_supplemental_1(packer, CAN):
