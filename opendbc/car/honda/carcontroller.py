@@ -121,6 +121,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     self.odyssey_v9_angle_req = False
     self._odyssey_v9_e6_cnt = 0
     self._odyssey_v9_req_prev = False
+    self._odyssey_v9_arm_frames = 0
 
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update(self, self.CP, CC, CC_SP)
@@ -171,12 +172,20 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     # Send steering command.
     v9_angle_deg = None
     if self.odyssey_v9_angle_on:
-      # v9 500 Hz EPS Angle Mode: strict 0xE4 / 0xE6 mutual exclusion (0xE4 torque ALWAYS 0, request ALWAYS False).
+      # v9 500 Hz EPS Angle Mode: strict 0xE4 / 0xE6 mutual exclusion.
+      # 0xE4 ALWAYS carries STEER_TORQUE = 0, with STEER_TORQUE_REQUEST = CC.latActive so feature_switch_v2
+      # arms Feature Bit 2 (0xC6) after 10 valid frames (100 ms) while stock LKAS outputs strictly 0 counts.
       apply_torque = 0
       self.last_torque = 0.0
-      can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, 0, False, self.tja_control,
+      e4_req = bool(CC.latActive)
+      can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, 0, e4_req, self.tja_control,
                                                         self.odyssey_eps_feature))
-      angle_req = bool(self.odyssey_v9_angle_req)
+      if e4_req:
+        self._odyssey_v9_arm_frames = min(self._odyssey_v9_arm_frames + 1, 20)
+      else:
+        self._odyssey_v9_arm_frames = 0
+      # Wait 12 frames (120 ms) after engage so Bit 2 is guaranteed armed before sending ANGLE_REQ=1 bumplessly.
+      angle_req = bool(self.odyssey_v9_angle_req) and (self._odyssey_v9_arm_frames >= 12)
       meas_deg = float(CS.out.steeringAngleDeg)
       v9_angle_deg = float(actuators.steeringAngleDeg) if angle_req else meas_deg
       if angle_req and not self._odyssey_v9_req_prev:
@@ -187,6 +196,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       self._odyssey_v9_e6_cnt = (self._odyssey_v9_e6_cnt + 1) & 0x3
     else:
       self._odyssey_v9_req_prev = False
+      self._odyssey_v9_arm_frames = 0
       can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, apply_torque, CC.latActive, self.tja_control,
                                                         self.odyssey_eps_feature))
 
