@@ -122,6 +122,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     self._odyssey_v9_e6_cnt = 0
     self._odyssey_v9_req_prev = False
     self._odyssey_v9_arm_frames = 0
+    self._odyssey_v9_last_deg = 0.0
 
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update(self, self.CP, CC, CC_SP)
@@ -187,10 +188,19 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       # Wait 12 frames (120 ms) after engage so Bit 2 is guaranteed armed before sending ANGLE_REQ=1 bumplessly.
       angle_req = bool(self.odyssey_v9_angle_req) and (self._odyssey_v9_arm_frames >= 12)
       meas_deg = float(CS.out.steeringAngleDeg)
-      v9_angle_deg = float(actuators.steeringAngleDeg) if angle_req else meas_deg
-      if angle_req and not self._odyssey_v9_req_prev:
-        # Guard entry tick within +/-1.5 deg of live SAS (strictly inside Panda's +/-2.5 deg bumpless re-entry window).
-        v9_angle_deg = float(np.clip(v9_angle_deg, meas_deg - 1.5, meas_deg + 1.5))
+      if not angle_req:
+        v9_angle_deg = meas_deg
+        self._odyssey_v9_last_deg = meas_deg
+      elif not self._odyssey_v9_req_prev:
+        # Exact bumpless entry right at live SAS (0.0 deg jump into Panda & EPS).
+        v9_angle_deg = meas_deg
+        self._odyssey_v9_last_deg = meas_deg
+      else:
+        # Slew-limit strictly inside Panda's speed-dependent rate envelope (2.6 -> 1.05 -> 0.35 deg/tick @ 100 Hz).
+        max_step = float(np.interp(CS.out.vEgo, (5.0, 15.0, 35.0), (2.6, 1.05, 0.35)))
+        raw_target = float(actuators.steeringAngleDeg)
+        v9_angle_deg = self._odyssey_v9_last_deg + float(np.clip(raw_target - self._odyssey_v9_last_deg, -max_step, max_step))
+        self._odyssey_v9_last_deg = v9_angle_deg
       self._odyssey_v9_req_prev = angle_req
       can_sends.append(hondacan.create_steering_angle_control(self.CAN, v9_angle_deg, angle_req, self._odyssey_v9_e6_cnt))
       self._odyssey_v9_e6_cnt = (self._odyssey_v9_e6_cnt + 1) & 0x3
