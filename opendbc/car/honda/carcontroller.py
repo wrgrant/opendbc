@@ -185,30 +185,48 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
         self._odyssey_v9_arm_frames = min(self._odyssey_v9_arm_frames + 1, 20)
       else:
         self._odyssey_v9_arm_frames = 0
-      # Wait 12 frames (120 ms) after engage so Bit 2 is guaranteed armed before sending ANGLE_REQ=1 bumplessly.
-      angle_req = bool(self.odyssey_v9_angle_req) and (self._odyssey_v9_arm_frames >= 12)
+      # Wait 12 frames (120 ms) after engage and confirm 0x18F STEER_CONTROL_ACTIVE before sending ANGLE_REQ=1.
+      eps_active = bool(getattr(CS, 'odyssey_eps_active', True))
       meas_deg = float(CS.out.steeringAngleDeg)
+      meas_ok = bool(np.isfinite(meas_deg))
+      if not meas_ok:
+        meas_deg = 0.0
+      angle_req = bool(self.odyssey_v9_angle_req) and (self._odyssey_v9_arm_frames >= 12) and eps_active and meas_ok
+      v_ego = float(CS.out.vEgo) if np.isfinite(CS.out.vEgo) else 35.0
+      max_ang = float(np.interp(v_ego, (5.0, 15.0, 35.0), (505.0, 175.0, 42.0)))
+      max_err = float(np.interp(v_ego, (5.0, 15.0, 35.0), (40.0, 22.0, 10.0)))
       if not angle_req:
-        v9_angle_deg = meas_deg
-        self._odyssey_v9_last_deg = meas_deg
+        v9_angle_deg = float(np.clip(meas_deg, -510.0, 510.0))
+        self._odyssey_v9_last_deg = v9_angle_deg
       elif not self._odyssey_v9_req_prev:
-        # Exact bumpless entry right at live SAS (0.0 deg jump into Panda & EPS).
-        v9_angle_deg = meas_deg
-        self._odyssey_v9_last_deg = meas_deg
+        # Exact bumpless entry right at live SAS, clamped inside Panda's speed-dependent ceiling & SAS window.
+        v9_angle_deg = float(np.clip(np.clip(meas_deg, meas_deg - max_err, meas_deg + max_err), -max_ang, max_ang))
+        self._odyssey_v9_last_deg = v9_angle_deg
       else:
-        # Slew-limit strictly inside Panda's speed-dependent rate envelope (2.6 -> 1.05 -> 0.35 deg/tick @ 100 Hz).
-        max_step = float(np.interp(CS.out.vEgo, (5.0, 15.0, 35.0), (2.6, 1.05, 0.35)))
+        # Slew-limit strictly inside Panda's speed-dependent rate, error, and absolute ceiling envelope.
+        max_step = float(np.interp(v_ego, (5.0, 15.0, 35.0), (2.6, 1.05, 0.35)))
         raw_target = float(actuators.steeringAngleDeg)
-        v9_angle_deg = self._odyssey_v9_last_deg + float(np.clip(raw_target - self._odyssey_v9_last_deg, -max_step, max_step))
+        if not np.isfinite(raw_target):
+          raw_target = self._odyssey_v9_last_deg
+        stepped = self._odyssey_v9_last_deg + float(np.clip(raw_target - self._odyssey_v9_last_deg, -max_step, max_step))
+        v9_angle_deg = float(np.clip(np.clip(stepped, meas_deg - max_err, meas_deg + max_err), -max_ang, max_ang))
         self._odyssey_v9_last_deg = v9_angle_deg
       self._odyssey_v9_req_prev = angle_req
       can_sends.append(hondacan.create_steering_angle_control(self.CAN, v9_angle_deg, angle_req, self._odyssey_v9_e6_cnt))
       self._odyssey_v9_e6_cnt = (self._odyssey_v9_e6_cnt + 1) & 0x3
     else:
-      self._odyssey_v9_req_prev = False
-      self._odyssey_v9_arm_frames = 0
-      can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, apply_torque, CC.latActive, self.tja_control,
-                                                        self.odyssey_eps_feature))
+      if self._odyssey_v9_arm_frames > 0 or self._odyssey_v9_req_prev:
+        # Mode-exit guard: emit one clean zero-torque, Bit-2-OFF 0xE4 disarm frame before any legacy torque.
+        self._odyssey_v9_req_prev = False
+        self._odyssey_v9_arm_frames = 0
+        apply_torque = 0
+        self.last_torque = 0.0
+        exit_feature = 0x82 if (self.odyssey_eps_feature & 0x04) else self.odyssey_eps_feature
+        can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, 0, False, self.tja_control,
+                                                          exit_feature))
+      else:
+        can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, apply_torque, CC.latActive, self.tja_control,
+                                                          self.odyssey_eps_feature))
 
     # wind brake from air resistance decel at high speed
     wind_brake = np.interp(CS.out.vEgo, [0.0, 2.3, 35.0], [0.001, 0.002, 0.15])
